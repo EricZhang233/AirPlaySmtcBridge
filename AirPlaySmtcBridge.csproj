@@ -69,4 +69,7 @@
   </ItemGroup>
 
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Target Name="CleanBridgeIntermediates" AfterTargets="Clean">
+    <RemoveDir Directories="$(MSBuildProjectDirectory)\bin;$(MSBuildProjectDirectory)\obj;$(MSBuildProjectDirectory)\payload" />
+  </Target>
 </Project>
