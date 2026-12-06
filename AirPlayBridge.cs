@@ -268,9 +268,118 @@ public static class Program
         [DllImport("Packet.dll")] static extern bool PacketReceivePacket(IntPtr a, IntPtr p, bool sync);
         [DllImport("Packet.dll")] static extern bool PacketFreePacket(IntPtr p);
 
+        [DllImport("Packet.dll")] static extern IntPtr PacketGetReadEvent(IntPtr adapter);
+        [DllImport("Packet.dll")] static extern bool PacketSetBpf(IntPtr adapter, ref BpfProgram program);
+        [StructLayout(LayoutKind.Sequential)]
+        struct BpfProgram { public uint Length; public IntPtr Instructions; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BpfInstruction
+        {
+            public ushort Code;
+            public byte OnTrue, OnFalse;
+            public uint Value;
+        }
+
+        // Packet.dll accepts classic BPF directly. The offsets here match Feed's Ethernet/IP parser.
+        static class CaptureBpf
+        {
+            const ushort LoadByte = 0x30, LoadHalf = 0x28, LoadWord = 0x20;
+            const ushort LoadHeaderLength = 0xb1, LoadHalfIndexed = 0x48, Equal = 0x15, Return = 0x06;
+
+            sealed class ProgramBuilder
+            {
+                readonly List<BpfInstruction> instructions = new List<BpfInstruction>();
+                readonly Dictionary<string,int> labels = new Dictionary<string,int>();
+                readonly Dictionary<int,string[]> branches = new Dictionary<int,string[]>();
+
+                public void Mark(string label) { labels.Add(label, instructions.Count); }
+                public void Emit(ushort code, uint value) { instructions.Add(new BpfInstruction { Code = code, Value = value }); }
+
+                public void Match(uint value, string onTrue, string onFalse = null)
+                {
+                    branches.Add(instructions.Count, new[] { onTrue, onFalse });
+                    Emit(Equal, value);
+                }
+
+                public BpfInstruction[] Build()
+                {
+                    var program = instructions.ToArray();
+                    foreach (var branch in branches) {
+                        int index = branch.Key;
+                        program[index].OnTrue = Offset(index, branch.Value[0]);
+                        program[index].OnFalse = Offset(index, branch.Value[1]);
+                    }
+                    return program;
+                }
+
+                byte Offset(int index, string label)
+                {
+                    return label == null ? (byte)0 : checked((byte)(labels[label] - index - 1));
+                }
+            }
+
+            public static BpfInstruction[] Build(int rtsp, int raop, string peer, HashSet<int> audioPorts)
+            {
+                var b = new ProgramBuilder();
+                IPAddress address;
+                byte[] peerBytes = IPAddress.TryParse(peer, out address) ? address.GetAddressBytes() : new byte[0];
+                b.Emit(LoadHalf, 12);
+                b.Match(0x8100, "accept");
+                b.Match(0x88a8, "accept");
+                b.Match(0x0800, "v4");
+                b.Match(0x86dd, "v6", "reject");
+                WriteFamily(b, false, rtsp, raop, peerBytes, audioPorts);
+                WriteFamily(b, true, rtsp, raop, peerBytes, audioPorts);
+                b.Mark("accept");
+                b.Emit(Return, 65535);
+                b.Mark("reject");
+                b.Emit(Return, 0);
+                return b.Build();
+            }
+
+            static void WriteFamily(ProgramBuilder b, bool ipv6, int rtsp, int raop, byte[] peer, HashSet<int> audioPorts)
+            {
+                string family = ipv6 ? "v6" : "v4", tcp = family + "tcp", udp = family + "udp";
+                ushort loadPort = ipv6 ? LoadHalf : LoadHalfIndexed;
+                uint sourcePort = ipv6 ? 54u : 14u;
+                b.Mark(family);
+                if (!ipv6) b.Emit(LoadHeaderLength, 14);
+                b.Emit(LoadByte, ipv6 ? 20u : 23u);
+                b.Match(6, tcp);
+                b.Match(17, udp, "reject");
+                b.Mark(tcp);
+                b.Emit(loadPort, sourcePort);
+                b.Match((uint)rtsp, "accept");
+                if (raop != rtsp) b.Match((uint)raop, "accept");
+                b.Emit(loadPort, sourcePort + 2);
+                b.Match((uint)rtsp, "accept");
+                if (raop != rtsp) b.Match((uint)raop, "accept", "reject");
+                else b.Emit(Return, 0);
+
+                b.Mark(udp);
+                b.Emit(loadPort, sourcePort);
+                b.Match(5353, "accept");
+                b.Emit(loadPort, sourcePort + 2);
+                b.Match(5353, "accept");
+                if (peer.Length == (ipv6 ? 16 : 4)) {
+                    for (int i = 0; i < peer.Length; i += 4) {
+                        b.Emit(LoadWord, (uint)((ipv6 ? 22 : 26) + i));
+                        uint word = ((uint)peer[i] << 24) | ((uint)peer[i+1] << 16) | ((uint)peer[i+2] << 8) | peer[i+3];
+                        b.Match(word, null, "reject");
+                    }
+                    if (audioPorts.Count == 0 || audioPorts.Count > 32) { b.Emit(Return, 65535); return; }
+                    b.Emit(loadPort, sourcePort + 2);
+                    foreach (int port in audioPorts) b.Match((uint)port, "accept");
+                }
+                b.Emit(Return, 0);
+            }
+        }
+
         class CaptureAdapter
         {
-            public IntPtr Adapter, Packet, Memory;
+            public IntPtr Adapter, Packet;
+            public EventWaitHandle ReadEvent;
             public string Name, LocalIPv4 = "";
             public readonly HashSet<string> LocalAddresses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly List<byte> ClientToReceiver = new List<byte>();
@@ -281,7 +390,19 @@ public static class Program
         readonly List<CaptureAdapter> adapters = new List<CaptureAdapter>();
         readonly HashSet<int> negotiatedAudioPorts = new HashSet<int>();
         string negotiatedAudioPeer = "";
-        const int MemSize = 2 * 1024 * 1024;
+        const int BatchSize = 256 * 1024;
+        const int DriverBufferSize = 512 * 1024;
+        readonly byte[] batch = new byte[BatchSize];
+        readonly AutoResetEvent configurationChanged = new AutoResetEvent(false);
+        GCHandle pinnedBatch;
+        WaitHandle[] readHandles;
+        int firstAdapter;
+        string filteredPeer;
+        int filteredRtsp, filteredRaop, filteredAudioPorts;
+        bool useReadEvents = true;
+        public DateTime LastControlAt = DateTime.MinValue;
+
+        public void SignalConfigurationChange() { configurationChanged.Set(); }
 
         public long Frames, RtspPackets, AudioPkts;
         public volatile int RtspPort = 7000;
@@ -310,6 +431,7 @@ public static class Program
             int blank = Array.IndexOf(parts, "");
             if (blank < 0) blank = parts.Length;
             int opened = 0;
+            pinnedBatch = GCHandle.Alloc(batch, GCHandleType.Pinned);
             // Scale the blocking read timeout by adapter count to reduce empty reads
             // while keeping a complete idle sweep within roughly 1.2 seconds.
             int readTimeoutMs = Math.Max(1, Math.Min(75, 1200 / Math.Max(1, blank)));
@@ -351,22 +473,39 @@ public static class Program
                 if (capture.Adapter == IntPtr.Zero || capture.Adapter == (IntPtr)(-1))
                 { failures.Add(name + " (open failed)"); continue; }
                 PacketSetHwFilter(capture.Adapter, 0x002F);
-                PacketSetBuff(capture.Adapter, 2 * 1024 * 1024);
-                PacketSetReadTimeout(capture.Adapter, readTimeoutMs);
+                PacketSetBuff(capture.Adapter, DriverBufferSize);
                 PacketSetMinToCopy(capture.Adapter, 0);
                 capture.Packet = PacketAllocatePacket();
-                capture.Memory = Marshal.AllocHGlobal(MemSize);
-                if (capture.Packet == IntPtr.Zero || capture.Memory == IntPtr.Zero ||
-                    !PacketInitPacket(capture.Packet, capture.Memory, MemSize))
+                if (capture.Packet == IntPtr.Zero ||
+                    !PacketInitPacket(capture.Packet, pinnedBatch.AddrOfPinnedObject(), BatchSize))
                 {
                     CloseAdapter(capture);
                     failures.Add(name + " (packet buffer failed)");
                     continue;
                 }
+                try {
+                    var readEvent = PacketGetReadEvent(capture.Adapter);
+                    if (readEvent != IntPtr.Zero && readEvent != new IntPtr(-1)) {
+                        capture.ReadEvent = new EventWaitHandle(false, EventResetMode.ManualReset);
+                        capture.ReadEvent.SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(readEvent, false);
+                    }
+                } catch (EntryPointNotFoundException) { }
+                useReadEvents &= capture.ReadEvent != null;
                 adapters.Add(capture);
                 opened++;
             }
-            if (opened == 0) return "no Npcap adapters could be opened";
+            if (opened == 0) { Close(); return "no Npcap adapters could be opened"; }
+            var handles = new List<WaitHandle> { configurationChanged };
+            if (stopEvent != null) handles.Add(stopEvent);
+            firstAdapter = handles.Count;
+            useReadEvents &= handles.Count + adapters.Count <= 64;
+            foreach (var capture in adapters) {
+                PacketSetReadTimeout(capture.Adapter, useReadEvents ? -1 : readTimeoutMs);
+                if (useReadEvents) handles.Add(capture.ReadEvent);
+            }
+            readHandles = handles.ToArray();
+            UpdateCaptureFilter();
+            Log("capture wait: " + (useReadEvents ? "adapter events" : "blocking reads"));
             return "OK: capturing " + opened + " Npcap adapter(s)" +
                 (failures.Count > 0 ? "; skipped " + failures.Count : "");
         }
@@ -374,15 +513,16 @@ public static class Program
         static void CloseAdapter(CaptureAdapter capture)
         {
             try { if (capture.Packet != IntPtr.Zero) PacketFreePacket(capture.Packet); } catch { }
-            try { if (capture.Memory != IntPtr.Zero) Marshal.FreeHGlobal(capture.Memory); } catch { }
+            if (capture.ReadEvent != null) capture.ReadEvent.Dispose();
             try { if (capture.Adapter != IntPtr.Zero) PacketCloseAdapter(capture.Adapter); } catch { }
-            capture.Packet = IntPtr.Zero; capture.Memory = IntPtr.Zero; capture.Adapter = IntPtr.Zero;
+            capture.Adapter = capture.Packet = IntPtr.Zero;
         }
 
         public void Close()
         {
             foreach (var capture in adapters) CloseAdapter(capture);
             adapters.Clear();
+            if (pinnedBatch.IsAllocated) pinnedBatch.Free();
         }
 
         static string NormalizeAddress(string address)
@@ -394,34 +534,77 @@ public static class Program
         static ushort U16(byte[] b, int o) { return (ushort)((b[o] << 8) | b[o + 1]); }
         static uint U32(byte[] b, int o) { return (uint)((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]); }
 
-        /// <summary>Receive for up to timeoutMs and parse; returns the list of protocol events.</summary>
+        void UpdateCaptureFilter()
+        {
+            int rtsp = RtspPort, raop = RaopPort;
+            string peer = ActivePeer;
+            int portCount = negotiatedAudioPorts.Count;
+            if (rtsp == filteredRtsp && raop == filteredRaop && peer == filteredPeer && portCount == filteredAudioPorts) return;
+            filteredRtsp = rtsp;
+            filteredRaop = raop;
+            filteredPeer = peer;
+            filteredAudioPorts = portCount;
+            try {
+                var instructions = CaptureBpf.Build(rtsp, raop, peer, negotiatedAudioPorts);
+                var pinned = GCHandle.Alloc(instructions, GCHandleType.Pinned);
+                try {
+                    var program = new BpfProgram { Length = (uint)instructions.Length, Instructions = pinned.AddrOfPinnedObject() };
+                    int installed = 0;
+                    foreach (var capture in adapters)
+                        if (PacketSetBpf(capture.Adapter, ref program)) installed++;
+                    if (installed != adapters.Count || Verbose || string.IsNullOrEmpty(peer))
+                        Log("capture filter installed on " + installed + "/" + adapters.Count + " adapters");
+                } finally { pinned.Free(); }
+            } catch (Exception e) { Log("capture filter: " + e.Message); }
+        }
+
+
         public List<string> Pump(int timeoutMs)
         {
+            UpdateCaptureFilter();
             var events = new List<string>();
-            var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < timeoutMs)
-            {
-                foreach (var capture in adapters)
-                {
-                    if (PacketReceivePacket(capture.Adapter, capture.Packet, true) == false) continue;
-                    var p = (PACKET)Marshal.PtrToStructure(capture.Packet, typeof(PACKET));
-                    uint n = p.BytesReceived;
-                    if (n == 0) continue;
-                    var raw = new byte[n];
-                    Marshal.Copy(capture.Memory, raw, 0, (int)n);
-                    int off = 0;
-                    while (off + 20 <= n)
-                    {
-                        int caplen = (raw[off + 8]) | (raw[off + 9] << 8) | (raw[off + 10] << 16) | (raw[off + 11] << 24);
-                        if (caplen <= 0 || caplen > 65535 || off + 20 + caplen > n) break;
-                        Frames++;
-                        Feed(capture, raw, off + 20, caplen, events);
-                        off += ((20 + caplen) + 3) & ~3;
-                    }
-                }
+            if (!useReadEvents) {
+                foreach (var capture in adapters) ReadBatch(capture, events);
+                return events;
+            }
+            int ready = WaitHandle.WaitAny(readHandles, timeoutMs);
+            if (ready >= firstAdapter && ready < readHandles.Length) {
+                ReadBatch(adapters[ready - firstAdapter], events);
+                for (int i = 0; i < adapters.Count; i++)
+                    if (i != ready - firstAdapter && adapters[i].ReadEvent.WaitOne(0))
+                        ReadBatch(adapters[i], events);
             }
             return events;
         }
+
+        void ReadBatch(CaptureAdapter capture, List<string> events)
+        {
+            if (!PacketReceivePacket(capture.Adapter, capture.Packet, true)) return;
+            var packet = (PACKET)Marshal.PtrToStructure(capture.Packet, typeof(PACKET));
+            uint n = packet.BytesReceived;
+            for (int off = 0; off + 20 <= n;) {
+                int caplen = batch[off + 8] | (batch[off + 9] << 8) | (batch[off + 10] << 16) | (batch[off + 11] << 24);
+                if (caplen <= 0 || caplen > 65535 || off + 20 + caplen > n) break;
+                Frames++;
+                Feed(capture, batch, off + 20, caplen, events);
+                off += ((20 + caplen) + 3) & ~3;
+            }
+        }
+
+        public void ResetSession()
+        {
+            ActivePeer = PeerV4 = PeerV6 = negotiatedAudioPeer = "";
+            negotiatedAudioPorts.Clear();
+            LastControlAt = DateTime.MinValue;
+            foreach (var capture in adapters) {
+                capture.ClientToReceiver.Clear();
+                capture.ReceiverToClient.Clear();
+                capture.ClientToReceiver.TrimExcess();
+                capture.ReceiverToClient.TrimExcess();
+                capture.ClientCursor = capture.ReceiverCursor = 0;
+            }
+        }
+
 
         void Feed(CaptureAdapter capture, byte[] f, int baseOff, int len, List<string> events)
         {
@@ -501,6 +684,7 @@ public static class Program
                 }
                 string peer = NormalizeAddress(src);
                 ActivePeer = src;
+                LastControlAt = DateTime.UtcNow;
                 if (negotiatedAudioPeer != peer)
                 {
                     negotiatedAudioPorts.Clear();
@@ -792,18 +976,8 @@ public static class Program
         }
         static string Stamp() { return DateTime.Now.ToString("HH:mm:ss"); }
 
-        /// <summary>Use the peer of the current RTSP control session, not a cached mDNS address.</summary>
-        public static void UpdatePeerFromRtsp()
-        {
-            if (Port == 0 || SnifferRef == null) return;
-            string peer = Scopeify(SnifferRef.ActivePeer);
-            if (string.IsNullOrEmpty(peer) || peer == Host) return;
-            Host = peer;
-            Log("DACP target updated from active RTSP peer: " + Host + ":" + Port);
-        }
-
         // ---- mDNS: multicast query, then unicast to candidates we already know
-        public static string Resolve(int timeoutMs)
+        public static string Resolve(string activePeer, string token, int timeoutMs)
         {
             try
             {
@@ -813,9 +987,9 @@ public static class Program
                 int port = 0; string ip = "";
                 // Prefer the endpoint of the active RTSP peer. Multicast answers may contain
                 // several DACP services when multiple adapters or receivers are present.
-                string activePeer = SnifferRef != null ? SnifferRef.ActivePeer : "";
+
                 string activeEndpoint;
-                if (!string.IsNullOrEmpty(activePeer) && TryResolvePeer(activePeer, q, timeoutMs, out activeEndpoint))
+                if (!string.IsNullOrEmpty(activePeer) && TryResolvePeer(activePeer, token, q, timeoutMs, out activeEndpoint))
                     return activeEndpoint;
                 // 1) multicast (v4 + v6)
                 foreach (var target in new[] { new IPEndPoint(IPAddress.Parse("224.0.0.251"), 5353), new IPEndPoint(IPAddress.Parse("ff02::fb"), 5353) })
@@ -861,21 +1035,40 @@ public static class Program
                 }
                 if (port != 0)
                 {
-                    Port = port;
-                    if (ip.Length > 0) Host = Scopeify(ip);
-                    if (string.IsNullOrEmpty(Host)) return "";
-                    return Host + ":" + Port;
+                    return SetEndpoint(activePeer, token, port);
                 }
                 return "";
             }
             catch (Exception ex) { return "EXC " + ex.Message; }
         }
 
-        static bool TryResolvePeer(string peer, byte[] query, int timeoutMs, out string endpoint)
+        static readonly object EndpointLock = new object();
+
+        public static void SetToken(string token)
+        {
+            lock (EndpointLock) {
+                if (Token == token) return;
+                Token = token;
+                Host = "";
+                Port = 0;
+            }
+        }
+
+        static string SetEndpoint(string peer, string token, int port)
+        {
+            lock (EndpointLock) {
+                if (string.IsNullOrEmpty(token) || Token != token || SnifferRef.ActivePeer != peer) return "";
+                Host = Scopeify(peer);
+                Port = port;
+                return Host + ":" + Port;
+            }
+        }
+
+        static bool TryResolvePeer(string peer, string token, byte[] query, int timeoutMs, out string endpoint)
         {
             endpoint = "";
             IPAddress address;
-            if (!IPAddress.TryParse(peer, out address)) return false;
+            if (!IPAddress.TryParse(Scopeify(peer), out address)) return false;
             try
             {
                 using (var u = new UdpClient(address.AddressFamily))
@@ -892,10 +1085,8 @@ public static class Program
                         int port = 0; string host = "";
                         ParseMdns(response, ref port, ref host, new List<IPAddress>(), "_dacp._tcp.local");
                         if (port == 0) continue;
-                        Port = port;
-                        Host = Scopeify(peer);
-                        endpoint = Host + ":" + Port;
-                        return true;
+                        endpoint = SetEndpoint(peer, token, port);
+                        return !string.IsNullOrEmpty(endpoint);
                     }
                 }
             }
@@ -1020,12 +1211,14 @@ public static class Program
             if (port > 0 && SnifferRef != null && SnifferRef.RtspPort != port)
             {
                 SnifferRef.RtspPort = port;
+                SnifferRef.SignalConfigurationChange();
                 Log("AirPlay RTSP port discovered from _airplay._tcp mDNS: " + port);
             }
             port = ResolveServicePort("_raop._tcp.local", timeoutMs);
             if (port > 0 && SnifferRef != null && SnifferRef.RaopPort != port)
             {
                 SnifferRef.RaopPort = port;
+                SnifferRef.SignalConfigurationChange();
                 Log("AirPlay RTSP port discovered from _raop._tcp mDNS: " + port);
             }
         }
@@ -1081,6 +1274,7 @@ public static class Program
             if (port > 0 && SnifferRef != null && SnifferRef.RtspPort != port)
             {
                 SnifferRef.RtspPort = port;
+                SnifferRef.SignalConfigurationChange();
                 Log("AirPlay RTSP port discovered from local _airplay._tcp advertisement: " + port);
             }
             port = 0;
@@ -1088,6 +1282,7 @@ public static class Program
             if (port > 0 && SnifferRef != null && SnifferRef.RaopPort != port)
             {
                 SnifferRef.RaopPort = port;
+                SnifferRef.SignalConfigurationChange();
                 Log("AirPlay RTSP port discovered from local _raop._tcp advertisement: " + port);
             }
         }
@@ -1445,9 +1640,7 @@ public static class Program
 
     // ------------------------------------------------------------------ main
     static Sniffer SnifferRef;
-    static readonly object DacpLock = new object();
     static Timer AirPlayDiscoveryTimer;
-    static Timer DacpDiscoveryTimer;
     static int AirPlayDiscoveryBusy;
     static int DacpDiscoveryBusy;
     static DateTime LastDacpTry = DateTime.MinValue;
@@ -1457,7 +1650,6 @@ public static class Program
     static DateTime LastAudioT = DateTime.MinValue;
     static long LastAudioN = 0;
     static double LastAudioRate = 0;
-    static string LastCtl = "";
     static bool SawKeepAlive = false;
     static string ArtPath = "";
 
@@ -1573,16 +1765,12 @@ public static class Program
         // Re-query periodically so the bridge follows a receiver that starts after us or
         // changes its advertised AirPlay service port. Local mDNS announcements are also
         // observed by the packet sniffer if Windows does not loop our own query back.
-        AirPlayDiscoveryTimer = new Timer(DiscoverAirPlayPort, null, 0, 20000);
-
-        if (!NoControl)
-        {
-            Dacp.Enabled = true;
-            var d = Dacp.Resolve(6000);
-            Log("DACP endpoint: '" + d + "' (host='" + Dacp.Host + "' port=" + Dacp.Port + ")");
-            DacpDiscoveryTimer = new Timer(RefreshDacpEndpoint, null, 30000, 30000);
-        }
-        else { Dacp.Enabled = false; Log("reverse control DISABLED (--no-control): read-only mirror"); }
+        AirPlayDiscoveryTimer = new Timer(DiscoverAirPlayPort, null, 0, 120000);
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += delegate {
+            AirPlayDiscoveryTimer.Change(500, 120000);
+        };
+        Dacp.Enabled = !NoControl;
+        if (NoControl) Log("reverse control DISABLED (--no-control): read-only mirror");
 
         Log("listening for AirPlay RTSP on the discovered TCP port (initial fallback " + SnifferRef.RtspPort + ")");
         while (true)
@@ -1603,14 +1791,15 @@ public static class Program
         finally { Interlocked.Exchange(ref AirPlayDiscoveryBusy, 0); }
     }
 
-    static void RefreshDacpEndpoint(object ignored)
+    static void RefreshDacpEndpoint(object state)
     {
         if (Interlocked.CompareExchange(ref DacpDiscoveryBusy, 1, 0) != 0) return;
         try
         {
             string oldHost = Dacp.Host;
             int oldPort = Dacp.Port;
-            string endpoint = Dacp.Resolve(2000);
+            var request = (string[])state;
+            string endpoint = Dacp.Resolve(request[0], request[1], 2000);
             if (!string.IsNullOrEmpty(endpoint) && (oldHost != Dacp.Host || oldPort != Dacp.Port))
                 Log("DACP endpoint refreshed: '" + endpoint + "'");
         }
@@ -1679,17 +1868,31 @@ public static class Program
         catch (Exception ex) { Log("AUMID registration failed: " + ex.Message); }
     }
 
+    static void ResetCaptureSession()
+    {
+        SnifferRef.ResetSession();
+        Dacp.SetToken("");
+        LastDacpTry = DateTime.MinValue;
+        St.HasHeartbeat = St.HasSessionGone = St.TokenSeen = false;
+        St.SawAudio = St.LoggedWaiting = false;
+        LastAudioN = SnifferRef.AudioPkts;
+        LastAudioT = DateTime.MinValue;
+        LastAudioRate = 0;
+    }
+
     static void Tick()
     {
+        bool hasPeer = !string.IsNullOrEmpty(SnifferRef.ActivePeer);
+        var events = SnifferRef.Pump(St.HasData || hasPeer ? PollMs :
+            Verbose || stopEvent == null ? 30000 : Timeout.Infinite);
         var now = DateTime.Now;
-        // graceful stop request (AirPlayBridge.exe --stop): unregister, then leave.
         if (stopEvent != null && stopEvent.WaitOne(0))
         {
             Log("stop requested -> unregistering the SMTC session and exiting");
             Smtc.Stop();
+            SnifferRef.Close();
             Environment.Exit(0);
         }
-        var events = SnifferRef.Pump(PollMs);
         foreach (var rawEvent in events)
         {
           foreach (var e in rawEvent.Split('\n'))
@@ -1765,8 +1968,8 @@ public static class Program
                 case "D":
                     if (p.Length > 2 && p[2].Length > 0)
                     {
-                        Dacp.Token = p[2];
-                        Dacp.UpdatePeerFromRtsp();
+                        if (Dacp.Token != p[2]) LastDacpTry = DateTime.MinValue;
+                        Dacp.SetToken(p[2]);
                         if (!St.TokenSeen) { St.TokenSeen = true; Log("Active-Remote token acquired from the live RTSP stream: " + p[2]); }
                     }
                     break;
@@ -1795,16 +1998,15 @@ public static class Program
         }
 
         // ---- control housekeeping
-        var ctl = Dacp.LastLog;
-        if (!string.IsNullOrEmpty(ctl) && ctl != LastCtl) { LastCtl = ctl; }
-        if (Dacp.Enabled && string.IsNullOrEmpty(Dacp.Host) && (now - LastDacpTry).TotalSeconds > 20)
+        string peer = SnifferRef.ActivePeer, token = Dacp.Token;
+        if (Dacp.Enabled && !string.IsNullOrEmpty(peer) && !string.IsNullOrEmpty(token) &&
+            (now - LastDacpTry).TotalSeconds >= (Dacp.Port == 0 ? 5 : 30))
         {
             LastDacpTry = now;
-            var d = Dacp.Resolve(4000);
-            if (!string.IsNullOrEmpty(d)) Log("DACP endpoint (retry): '" + d + "'");
+            ThreadPool.QueueUserWorkItem(RefreshDacpEndpoint, new[] { peer, token });
         }
         // ---- stats
-        if ((now - LastStat).TotalSeconds >= 30)
+        if (Verbose && (now - LastStat).TotalSeconds >= 30)
         {
             LastStat = now;
             Log(string.Format("stats: frames={0} rtsp[{1}]={2} audio={3:n0}/s title='{4}' status={5} pos={6:n1}/{7:n1} smtc={8} ctl[smtc={9} sent={10} kb={11}]",
@@ -1814,7 +2016,7 @@ public static class Program
 
         // ---- audio rate (large UDP packets) -> liveness fallback / "is the stream alive"
         long at = SnifferRef.AudioPkts;
-        if (at > 0) St.SawAudio = true;
+        if (at > LastAudioN) St.SawAudio = true;
         if (LastAudioT == DateTime.MinValue) { LastAudioN = at; LastAudioT = now; LastAudioRate = 0; }
         else
         {
@@ -1865,7 +2067,9 @@ public static class Program
         }
         bool kaGone = St.HasHeartbeat && (now - St.LastHeartbeat).TotalSeconds > DisconnectSecCfg;
         bool gone = St.HasSessionGone && (now - St.SessionGoneAt).TotalSeconds > DisconnectSecCfg;
-        if (St.HasData && (kaGone || gone))
+        bool inactive = !string.IsNullOrEmpty(SnifferRef.ActivePeer) && !St.AudioOn &&
+            DateTime.UtcNow - SnifferRef.LastControlAt > TimeSpan.FromSeconds(30);
+        if (St.HasData && (kaGone || gone || inactive))
         {
             double kaAge = St.HasHeartbeat ? (now - St.LastHeartbeat).TotalSeconds : -1;
             Log(string.Format("AirPlay session gone (keepalive {0}, disconnect hint {1}) -> unregistering SMTC",
@@ -1876,6 +2080,11 @@ public static class Program
             St.HasData = false; St.AudioOn = false; St.SawAudio = false; St.LoggedWaiting = false;
             St.Status = "Paused"; St.TokenSeen = false; St.HasHeartbeat = false; St.HasSessionGone = false;
             St.LastProgress = DateTime.MinValue; St.LastMetaAt = DateTime.MinValue; St.LastAnchorAt = DateTime.MinValue;
+            ResetCaptureSession();
+        }
+        else if (!St.HasData && inactive)
+        {
+            ResetCaptureSession();
         }
     }
 }
