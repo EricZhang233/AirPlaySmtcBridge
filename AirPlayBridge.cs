@@ -25,14 +25,19 @@ using Windows.Storage.Streams;
 // "unknown app"). In an SDK-style project these come from the project file instead, so they are
 // compiled only for the classic csc build to avoid duplicate-attribute errors.
 #if NETFRAMEWORK
-[assembly: System.Reflection.AssemblyTitle("AirPlaySmtcBridge.eric.app")]
-[assembly: System.Reflection.AssemblyProduct("AirPlaySmtcBridge.eric.app")]
-[assembly: System.Reflection.AssemblyCompany("eric")]
-[assembly: System.Reflection.AssemblyDescription("AirPlaySmtcBridge.eric.app")]
-[assembly: System.Reflection.AssemblyCopyright("eric")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyTitle(Program.ProjectName)]
+[assembly: System.Reflection.AssemblyProduct(Program.ProjectName)]
+[assembly: System.Reflection.AssemblyCompany("EricSoft")]
+[assembly: System.Reflection.AssemblyDescription(Program.ProjectName)]
+[assembly: System.Reflection.AssemblyCopyright("EricSoft")]
+[assembly: System.Reflection.AssemblyFileVersion(AppVersion.Version)]
+[assembly: System.Reflection.AssemblyVersion(AppVersion.Version)]
 #endif
+
+internal static class AppVersion
+{
+    internal const string Version = "1.0.0.0";
+}
 
 #if NETFRAMEWORK
 // .NET Framework's winmd projection does not expose SystemMediaTransportControlsInterop, so the
@@ -106,9 +111,10 @@ interface IPropertyStore
 public static class Program
 {
     // ------------------------------------------------------------------ config
-    const string Aumid = "AirPlaySmtcBridge";        // global identity (was eric.AirPlayBridge.app)
+    internal const string ProjectName = "AirPlaySmtcBridge";
+    const string Aumid = ProjectName;
     const string AppName = "AirPlay";                // bare name shown on the media card
-    const string ShortcutName = "AirPlaySmtcBridge"; // Start Menu shortcut file name
+    const string ShortcutName = ProjectName;
     const int PollMs = 150;
     const int DisconnectSec = 5;
     const int DriftGuardSec = 12;
@@ -121,9 +127,9 @@ public static class Program
     static readonly string[] LegacyAumids = { "Clawrin.AirPlayBridge", "eric.AirPlayBridge.app" };
     static EventWaitHandle stopEvent;
 
-    static readonly string Work = Path.Combine(Path.GetTempPath(), "eric", "AirPlayBridge");
+    static readonly string Work = Path.Combine(Path.GetTempPath(), "EricSoft", ProjectName);
     static readonly string ArtFile = Path.Combine(Work, "artwork.jpg");
-    static readonly string LogFile = Path.Combine(Work, "AirPlayBridge.log");
+    static readonly string LogFile = Path.Combine(Work, ProjectName + ".log");
 
     // ------------------------------------------------------------------ logging
     static readonly object LogLock = new object();
@@ -1741,7 +1747,6 @@ public static class Program
             return DefWindowProcW(h, m, w, l);
         };
         try { stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName); } catch { }
-        RegisterAumid();
         EnsureShortcut();
         Log("=== " + Path.GetFileName(System.Reflection.Assembly.GetEntryAssembly().Location) + " started (pid=" + Process.GetCurrentProcess().Id + ", log=" + LogFile + ") ===");
         Log("config: control=" + (!NoControl) + " timeline=" + (!NoTimeline) + " disconnectSec=" + DisconnectSecCfg);
@@ -1814,6 +1819,10 @@ public static class Program
         try
         {
             var exePath = System.Reflection.Assembly.GetEntryAssembly().Location;
+            using (var registration = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + ProjectName))
+                if (registration != null && String.Equals(registration.GetValue("InstallLocation") as string,
+                    Path.GetDirectoryName(exePath), StringComparison.OrdinalIgnoreCase)) return;
+            RegisterAumid();
             var startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 @"Microsoft\Windows\Start Menu\Programs");
             Directory.CreateDirectory(startMenu);

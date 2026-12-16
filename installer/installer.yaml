@@ -1,0 +1,15 @@
+productName: AirPlaySmtcBridge
+productId: AirPlaySmtcBridge
+mainExecutable: AirPlaySmtcBridge.exe
+publisher: EricSoft
+version:
+  file: ../AirPlayBridge.cs
+architecture: x64
+defaultInstallSubdirectory: '{UserPrograms}\{publisher}\{productName}'
+installDirectoryName: '{productName}'
+tempSubdirectory: '{publisher}\{productName}'
+defaultKeepData: false
+startupScope: user
+startupMode: checked
+startupExecutable: '{mainExecutable}'
+icon: ../airplay.ico

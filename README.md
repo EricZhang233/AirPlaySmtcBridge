@@ -20,7 +20,15 @@ AirPlaySmtcBridge 是一个 Windows 后台桥接程序：它被动读取本机�
 
 ## 构建
 
-本项目不提供预编译的 Release 包。以下两种构建方式分别说明各自需要的源码获取步骤；下载命令适用于公开仓库。
+GitHub Actions 在发布匹配应用版本的小写 `v` 标签后构建 x64 Setup 并附加到 Release。也可以使用以下方式从源码构建。 [GitHub Releases](https://github.com/EricZhang233/AirPlaySmtcBridge/releases)
+
+### 生成安装包
+
+在仓库根目录运行以下命令，使用固定版本的 EricSoftInstaller v1.0.0 生成 x64 安装包。需要 Git、PowerShell 7.3 或更新版本、Visual Studio C++ 构建工具和 Windows SDK。首次安装时默认勾选登录自启，可以取消勾选。
+
+```powershell
+pwsh.exe -NoProfile -File .\installer\build.ps1 -DestinationDirectory .\dist
+```
 
 ### 普通 Windows 环境（推荐，无需 Git 和其他额外安装，只需要完整的 Windows ）
 
@@ -65,7 +73,7 @@ dotnet build .\AirPlaySmtcBridge.csproj -c Release -p:Platform=x64
 双击 `AirPlaySmtcBridge.exe` 即可启动。程序没有主窗口；运行日志写入：
 
 ```text
-%TEMP%\eric\AirPlayBridge\AirPlayBridge.log
+%TEMP%\EricSoft\AirPlaySmtcBridge\AirPlaySmtcBridge.log
 ```
 
 支持以下命令行参数：
@@ -89,7 +97,7 @@ dotnet build .\AirPlaySmtcBridge.csproj -c Release -p:Platform=x64
 
 ## 开机自启设置
 
-将程序快捷方式放入当前 Windows 用户的“启动”文件夹即可：
+通过 Setup 安装时，首次安装默认勾选「登录 Windows 时启动」。直接使用编译出的 EXE 时，可将程序快捷方式放入当前 Windows 用户的“启动”文件夹。
 
 1. 按 `Win + R`，输入 `shell:startup` 并按回车，打开当前用户的启动文件夹。
 2. 将 `AirPlaySmtcBridge.exe` 的快捷方式（`.lnk`）复制到该文件夹。可以复制开始菜单中的 `AirPlaySmtcBridge` 快捷方式；如果没有该快捷方式，请右键程序文件，选择“创建快捷方式”，再将创建的快捷方式复制进去。
@@ -101,7 +109,7 @@ dotnet build .\AirPlaySmtcBridge.csproj -c Release -p:Platform=x64
 - **媒体信息与控制：** 从接收端发送的 AirPlay RTSP 流中读取媒体信息，并通过 DACP 将媒体控件操作发回发送设备。
 - **播放状态：** 依据发往本机的大包 UDP 音频流量推断；检测到音频包时显示“正在播放”，采样期间没有音频包时显示“已暂停”。
 - **播放进度：** 使用 AirPlay 上报的时间轴；两次上报之间由 Windows 继续推进显示。时间轴跳转范围设为零宽，以保留进度显示并关闭可拖动的跳转范围。
-- **会话与文件：** 使用 `AirPlaySmtcBridge` 作为进程互斥标识，避免多个实例同时运行。运行日志和临时封面保存在 `%TEMP%\eric\AirPlayBridge`。
+- **会话与文件：** 使用 `AirPlaySmtcBridge` 作为进程互斥标识，避免多个实例同时运行。运行日志、临时封面和下载的 Npcap 安装程序保存在 `%TEMP%\EricSoft\AirPlaySmtcBridge`。
 
 ## 限制
 

@@ -1,11 +1,13 @@
 # build-dotnet-framework-csharp.ps1 — compile with the .NET Framework C# compiler.
 # No .NET SDK required: WinRT comes from the OS winmd metadata, so the result is a single
 # native Win32 exe (GUI subsystem => no console window) that runs on any Windows 10/11.
+param([string]$OutputPath = (Join-Path $PSScriptRoot 'AirPlaySmtcBridge.exe'))
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $src = Join-Path $root 'AirPlayBridge.cs'
 $ico = Join-Path $root 'airplay.ico'
-$out = Join-Path $root 'AirPlaySmtcBridge.exe'
+$out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 
 $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $wm = Join-Path $env:WINDIR 'System32\WinMetadata'
