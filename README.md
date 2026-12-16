@@ -18,23 +18,25 @@ AirPlaySmtcBridge 是一个 Windows 后台桥接程序：它被动读取本机�
 - 首次运行如未检测到 Npcap，程序会提示并尝试从 Npcap 官网下载官方安装程序；安装需要在 Windows UAC 提示中由用户确认。程序自身不提权。
 - AirPlay 发送设备必须能通过网络发现并连接这台电脑上的本桥接程序和接收客户端；通常需要处于同一局域网，并允许 mDNS 和 AirPlay 流量通过。
 
-## 构建
+## 安装
 
-GitHub Actions 在发布匹配应用版本的小写 `v` 标签后构建 x64 Setup 并附加到 Release。也可以使用以下方式从源码构建。 [GitHub Releases](https://github.com/EricZhang233/AirPlaySmtcBridge/releases)
+从发布页下载并运行 `AirPlaySmtcBridge_Setup_<版本>.exe`。GitHub Actions 从匹配应用版本的小写 `v` 标签构建 ESI 安装包，并在发布后上传。发布页暂时没有安装包时，可以按下面的步骤从源码构建。 [GitHub Releases](https://github.com/EricZhang233/AirPlaySmtcBridge/releases)
 
-### 生成安装包
+### 从源码构建安装包
 
-在仓库根目录运行以下命令，使用固定版本的 EricSoftInstaller v1.0.0 生成 x64 安装包。需要 Git、PowerShell 7.3 或更新版本、Visual Studio C++ 构建工具和 Windows SDK。首次安装时默认勾选登录自启，可以取消勾选。
+在仓库根目录运行以下命令，使用固定版本的 EricSoftInstaller v1.0.0 生成 x64 安装包。需要 Git、PowerShell 7.3 或更新版本、Visual Studio C++ 构建工具和 Windows SDK。
 
 ```powershell
 pwsh.exe -NoProfile -File .\installer\build.ps1 -DestinationDirectory .\dist
 ```
 
-### 普通 Windows 环境（推荐，无需 Git 和其他额外安装，只需要完整的 Windows ）
+## 本地开发构建
 
-先下载源码 ZIP 并解压：
+以下命令生成用于本地调试和验证的应用 EXE。安装包由上面的 ESI 入口生成。
 
-在 PowerShell 中下载 `main` 分支并解压到当前目录：
+### 使用系统自带的 .NET Framework 编译器
+
+以下命令下载并解压 `main` 分支的源码。
 
 ```powershell
 Invoke-WebRequest -Uri "https://github.com/EricZhang233/AirPlaySmtcBridge/archive/refs/heads/main.zip" -OutFile AirPlaySmtcBridge-main.zip
@@ -70,11 +72,7 @@ dotnet build .\AirPlaySmtcBridge.csproj -c Release -p:Platform=x64
 
 ## 启动与参数
 
-双击 `AirPlaySmtcBridge.exe` 即可启动。程序没有主窗口；运行日志写入：
-
-```text
-%TEMP%\EricSoft\AirPlaySmtcBridge\AirPlaySmtcBridge.log
-```
+安装完成后，从开始菜单启动 AirPlaySmtcBridge。程序没有主窗口，运行日志写入 `%TEMP%\EricSoft\AirPlaySmtcBridge\AirPlaySmtcBridge.log`。
 
 支持以下命令行参数：
 
@@ -89,7 +87,7 @@ dotnet build .\AirPlaySmtcBridge.csproj -c Release -p:Platform=x64
 | `--fetch-npcap` | 仅下载并验证 Npcap 安装程序，不安装。 |
 | `--test-dialog` | 显示 Npcap 安装提示对话框，用于检查提示内容。 |
 
-例如，关闭回传控制并开启详细日志：
+在安装目录运行以下命令，可以关闭回传控制并开启详细日志。
 
 ```powershell
 .\AirPlaySmtcBridge.exe --no-control --verbose
@@ -97,11 +95,7 @@ dotnet build .\AirPlaySmtcBridge.csproj -c Release -p:Platform=x64
 
 ## 开机自启设置
 
-通过 Setup 安装时，首次安装默认勾选「登录 Windows 时启动」。直接使用编译出的 EXE 时，可将程序快捷方式放入当前 Windows 用户的“启动”文件夹。
-
-1. 按 `Win + R`，输入 `shell:startup` 并按回车，打开当前用户的启动文件夹。
-2. 将 `AirPlaySmtcBridge.exe` 的快捷方式（`.lnk`）复制到该文件夹。可以复制开始菜单中的 `AirPlaySmtcBridge` 快捷方式；如果没有该快捷方式，请右键程序文件，选择“创建快捷方式”，再将创建的快捷方式复制进去。
-3. 下次登录 Windows 时，程序会自动启动。此设置只对当前用户生效；请勿把程序本体移动到启动文件夹。
+Setup 首次安装时默认勾选「登录 Windows 时启动」，可在安装界面取消。启用后，程序会在当前用户下次登录 Windows 时启动。
 
 ## 工作方式
 
