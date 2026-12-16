@@ -32,11 +32,12 @@ using Windows.Storage.Streams;
 [assembly: System.Reflection.AssemblyCopyright("EricSoft")]
 [assembly: System.Reflection.AssemblyFileVersion(AppVersion.Version)]
 [assembly: System.Reflection.AssemblyVersion(AppVersion.Version)]
+[assembly: System.Reflection.AssemblyInformationalVersion(AppVersion.Version)]
 #endif
 
 internal static class AppVersion
 {
-    internal const string Version = "1.0.0.0";
+    internal const string Version = "1.0.0";
 }
 
 #if NETFRAMEWORK
